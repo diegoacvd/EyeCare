@@ -1,0 +1,1957 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:path_provider/path_provider.dart';
+
+/// Clean, single implementation of EyeTrackingPage.
+class EyeTrackingPage extends StatefulWidget {
+  const EyeTrackingPage({super.key});
+
+  @override
+  State<EyeTrackingPage> createState() => _EyeTrackingPageState();
+}
+
+class _EyeTrackingPageState extends State<EyeTrackingPage> {
+  CameraController? _controller;
+  FaceDetector? _faceDetector;
+
+  bool _streaming = false;
+  bool _isDetecting = false;
+  Timer? _captureTimer;
+  int _frames = 0;
+
+  // Tunables
+  final int _captureIntervalMs = 400;
+  final double _eyeClosedThreshold = 0.55;
+  final int _blinkMinClosedMs = 100;
+  final double _headTiltAngleThresholdDeg = 7.0;
+  final int _headTiltSustainedMs = 700;
+  final int _noBlinkThresholdMs = 12000;
+
+  Size? _previewSize;
+  Size? _lastImageSize;
+  Offset? _leftEyePreview;
+  Offset? _rightEyePreview;
+
+  bool _measuring = false;
+  final List<Map<String, dynamic>> _measurements = [];
+  bool _noBlinkAlerted = false;
+  bool _headTiltAlerted = false;
+
+  DateTime? _eyesClosedSince;
+  bool _eyesClosed = false;
+  DateTime? _lastBlinkTime;
+  DateTime? _headTiltSince;
+
+  @override
+  void dispose() {
+    _captureTimer?.cancel();
+    _captureTimer = null;
+    try {
+      _faceDetector?.close();
+    } catch (_) {}
+    try {
+      _controller?.dispose();
+    } catch (_) {}
+    super.dispose();
+  }
+
+  Future<void> _ensureInitialized() async {
+    if (_controller != null && _controller!.value.isInitialized) return;
+
+    if (!kIsWeb) {
+      final status = await Permission.camera.request();
+      if (!status.isGranted) return;
+    }
+
+    final cams = await availableCameras();
+    final cam = cams.firstWhere((c) => c.lensDirection == CameraLensDirection.front, orElse: () => cams.first);
+    _controller = CameraController(cam, ResolutionPreset.medium, enableAudio: false);
+    await _controller!.initialize();
+
+    if (!kIsWeb) {
+      _faceDetector = FaceDetector(options: FaceDetectorOptions(
+        enableContours: true,
+        enableLandmarks: true,
+        enableClassification: true,
+        performanceMode: FaceDetectorMode.fast,
+      ));
+    } else {
+      _faceDetector = null;
+    }
+  }
+
+  Future<void> _startStream() async {
+    if (_streaming) return;
+    try {
+      await _ensureInitialized();
+    } catch (e) {
+      debugPrint('Camera init failed: $e');
+      return;
+    }
+    _streaming = true;
+    _captureTimer?.cancel();
+    _captureTimer = Timer.periodic(Duration(milliseconds: _captureIntervalMs), (_) async {
+      if (!_streaming) return;
+      if (_isDetecting) return;
+      await _captureAndDetect();
+    });
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _stopStream() async {
+    _streaming = false;
+    _captureTimer?.cancel();
+    _captureTimer = null;
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _captureAndDetect() async {
+    if (_controller == null || !_controller!.value.isInitialized) return;
+    _isDetecting = true;
+    try {
+      final file = await _controller!.takePicture();
+      _frames++;
+      final bytes = await file.readAsBytes();
+      _lastImageSize = await _decodeImageSize(bytes);
+
+      if (_faceDetector == null) return;
+      final input = InputImage.fromFilePath(file.path);
+      final faces = await _faceDetector!.processImage(input);
+      debugPrint('MY_DEBUG_FACE: faces=${faces.length} frames=$_frames');
+      if (faces.isNotEmpty) _processFace(faces.first);
+    } catch (e) {
+      debugPrint('capture error: $e');
+    } finally {
+      _isDetecting = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<Size?> _decodeImageSize(Uint8List bytes) async {
+    try {
+      final c = Completer<ui.Image>();
+      ui.decodeImageFromList(bytes, (img) => c.complete(img));
+      final img = await c.future;
+      return Size(img.width.toDouble(), img.height.toDouble());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _processFace(Face f) {
+    final leftLm = f.landmarks[FaceLandmarkType.leftEye];
+    final rightLm = f.landmarks[FaceLandmarkType.rightEye];
+
+    if (leftLm != null && _lastImageSize != null && _previewSize != null) {
+      _leftEyePreview = _mapToPreview(Offset(leftLm.position.x.toDouble(), leftLm.position.y.toDouble()));
+    } else {
+      _leftEyePreview = null;
+    }
+    if (rightLm != null && _lastImageSize != null && _previewSize != null) {
+      _rightEyePreview = _mapToPreview(Offset(rightLm.position.x.toDouble(), rightLm.position.y.toDouble()));
+    } else {
+      _rightEyePreview = null;
+    }
+
+    final lop = f.leftEyeOpenProbability;
+    final rop = f.rightEyeOpenProbability;
+    bool? closed;
+    if (lop != null && rop != null) closed = ((lop + rop) / 2.0) < _eyeClosedThreshold;
+    else if (lop != null) closed = lop < _eyeClosedThreshold;
+    else if (rop != null) closed = rop < _eyeClosedThreshold;
+
+    final now = DateTime.now();
+    if (closed == true) {
+      if (!_eyesClosed) {
+        _eyesClosed = true;
+        _eyesClosedSince = now;
+      }
+    } else if (closed == false) {
+      if (_eyesClosed && _eyesClosedSince != null) {
+        final dur = now.difference(_eyesClosedSince!).inMilliseconds;
+        if (_measuring) _measurements.add({'ts': now.toIso8601String(), 'event': 'blink', 'duration_ms': dur, 'frame': _frames});
+        _lastBlinkTime = now;
+        _noBlinkAlerted = false;
+      }
+      _eyesClosed = false;
+      _eyesClosedSince = null;
+    }
+
+    final roll = f.headEulerAngleZ;
+    final pitch = f.headEulerAngleX;
+    bool tilted = false;
+    if (roll != null && roll.abs() >= _headTiltAngleThresholdDeg) tilted = true;
+    if (pitch != null && pitch.abs() >= _headTiltAngleThresholdDeg) tilted = true;
+    if (tilted) {
+      if (_headTiltSince == null) _headTiltSince = now;
+      else {
+        final dur = now.difference(_headTiltSince!).inMilliseconds;
+        if (!_headTiltAlerted && dur >= _headTiltSustainedMs) {
+          _headTiltAlerted = true;
+          try {
+            HapticFeedback.vibrate();
+          } catch (_) {}
+          if (_measuring) _measurements.add({'ts': now.toIso8601String(), 'event': 'head_tilt', 'roll': roll, 'pitch': pitch, 'frame': _frames});
+        }
+      }
+    } else {
+      _headTiltSince = null;
+      _headTiltAlerted = false;
+    }
+
+    bool shouldNoBlink = false;
+    if (_lastBlinkTime != null) {
+      final since = now.difference(_lastBlinkTime!).inMilliseconds;
+      if (since >= _noBlinkThresholdMs && !_noBlinkAlerted) shouldNoBlink = true;
+    } else if (_frames * _captureIntervalMs >= _noBlinkThresholdMs && !_noBlinkAlerted) {
+      shouldNoBlink = true;
+    }
+    if (shouldNoBlink) {
+      _noBlinkAlerted = true;
+      try {
+        HapticFeedback.vibrate();
+      } catch (_) {}
+      if (_measuring) _measurements.add({'ts': now.toIso8601String(), 'event': 'no_blink', 'frame': _frames});
+    }
+  }
+
+  Offset _mapToPreview(Offset imgPt) {
+    final wImg = _lastImageSize!.width;
+    final hImg = _lastImageSize!.height;
+    final wDst = _previewSize!.width;
+    final hDst = _previewSize!.height;
+    double x = (imgPt.dx / wImg) * wDst;
+    double y = (imgPt.dy / hImg) * hDst;
+    if (_controller?.description.lensDirection == CameraLensDirection.front) x = wDst - x;
+    return Offset(x, y);
+  }
+
+  Future<void> _exportCsv() async {
+    if (_measurements.isEmpty) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No hay muestras')));
+      return;
+    }
+    final sb = StringBuffer();
+    sb.writeln('ts,event,frame,info');
+    for (final m in _measurements) sb.writeln('${m['ts']},${m['event']},${m['frame'] ?? ''},"${m.toString()}"');
+    final dir = await getTemporaryDirectory();
+    final out = File('${dir.path}/eye_measurements_${DateTime.now().toIso8601String().replaceAll(':', '-')}.csv');
+    await out.writeAsString(sb.toString());
+    try {
+      await Clipboard.setData(ClipboardData(text: out.path));
+    } catch (_) {}
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Exportado: ${out.path}')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Eye Tracking')),
+      body: _controller == null || !_controller!.value.isInitialized
+          ? Center(child: ElevatedButton(onPressed: _startStream, child: const Text('Iniciar')))
+          : LayoutBuilder(builder: (context, bc) {
+              final s = Size(bc.maxWidth, bc.maxHeight);
+              if (_previewSize == null || _previewSize != s) _previewSize = s;
+              return Stack(fit: StackFit.expand, children: [
+                CameraPreview(_controller!),
+                if (_leftEyePreview != null) Positioned(left: _leftEyePreview!.dx - 8, top: _leftEyePreview!.dy - 8, child: _dot(Colors.green)),
+                if (_rightEyePreview != null) Positioned(left: _rightEyePreview!.dx - 8, top: _rightEyePreview!.dy - 8, child: _dot(Colors.blue)),
+                if (_headTiltAlerted) Positioned(left: 16, right: 16, top: 16, child: _banner('Alerta: inclinación de cabeza', Colors.redAccent)),
+                if (_noBlinkAlerted) Align(alignment: const Alignment(0, -0.15), child: _banner('Alerta: no se han detectado parpadeos', Colors.deepOrangeAccent)),
+                Positioned(left: 12, top: 12, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('Streaming: ${_streaming ? 'ON' : 'OFF'}', style: const TextStyle(color: Colors.white)), Text('Frames: $_frames', style: const TextStyle(color: Colors.white))])),
+              ]);
+            }),
+      floatingActionButton: Row(mainAxisSize: MainAxisSize.min, children: [
+        FloatingActionButton(onPressed: () async { if (_streaming) await _stopStream(); else await _startStream(); }, child: Icon(_streaming ? Icons.pause : Icons.play_arrow)),
+        const SizedBox(width: 8),
+        FloatingActionButton(onPressed: () { setState(() => _measuring = !_measuring); }, backgroundColor: _measuring ? Colors.red : null, child: Icon(_measuring ? Icons.stop : Icons.fiber_manual_record)),
+        const SizedBox(width: 8),
+        FloatingActionButton(onPressed: _exportCsv, child: const Icon(Icons.share)),
+      ]),
+    );
+  }
+
+  Widget _dot(Color c) => Container(width: 16, height: 16, decoration: BoxDecoration(color: c.withOpacity(0.9), shape: BoxShape.circle, border: Border.all(color: Colors.white)));
+  Widget _banner(String t, Color c) => Container(padding: const EdgeInsets.all(10), margin: const EdgeInsets.symmetric(horizontal: 8), decoration: BoxDecoration(color: c.withOpacity(0.95), borderRadius: BorderRadius.circular(8)), child: Row(mainAxisSize: MainAxisSize.min, children: [const Icon(Icons.warning, color: Colors.white), const SizedBox(width: 8), Flexible(child: Text(t, style: const TextStyle(color: Colors.white))) ]));
+}
+            ? Center(child: ElevatedButton(onPressed: _startStream, child: const Text('Iniciar')))
+            : LayoutBuilder(builder: (context, bc) {
+                final s = Size(bc.maxWidth, bc.maxHeight);
+                if (_previewSize == null || _previewSize != s) _previewSize = s;
+                return Stack(fit: StackFit.expand, children: [
+                  CameraPreview(_controller!),
+                  if (_leftEyePreview != null) Positioned(left: _leftEyePreview!.dx - 8, top: _leftEyePreview!.dy - 8, child: _dot(Colors.green)),
+                  if (_rightEyePreview != null) Positioned(left: _rightEyePreview!.dx - 8, top: _rightEyePreview!.dy - 8, child: _dot(Colors.blue)),
+                  if (_headTiltAlerted) Positioned(left: 16, right: 16, top: 16, child: _banner('Alerta: inclinación de cabeza', Colors.redAccent)),
+                  if (_noBlinkAlerted) Align(alignment: const Alignment(0, -0.15), child: _banner('Alerta: no se han detectado parpadeos', Colors.deepOrangeAccent)),
+                  Positioned(left: 12, top: 12, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('Streaming: ${_streaming ? 'ON' : 'OFF'}', style: const TextStyle(color: Colors.white)), Text('Frames: $_frames', style: const TextStyle(color: Colors.white))])),
+                ]);
+              }),
+        floatingActionButton: Row(mainAxisSize: MainAxisSize.min, children: [
+          FloatingActionButton(onPressed: () async { if (_streaming) await _stopStream(); else await _startStream(); }, child: Icon(_streaming ? Icons.pause : Icons.play_arrow)),
+          const SizedBox(width: 8),
+          FloatingActionButton(onPressed: () { setState(() => _measuring = !_measuring); }, backgroundColor: _measuring ? Colors.red : null, child: Icon(_measuring ? Icons.stop : Icons.fiber_manual_record)),
+          const SizedBox(width: 8),
+          FloatingActionButton(onPressed: _exportCsv, child: const Icon(Icons.share)),
+        ]),
+      );
+    }
+
+    Widget _dot(Color c) => Container(width: 16, height: 16, decoration: BoxDecoration(color: c.withOpacity(0.9), shape: BoxShape.circle, border: Border.all(color: Colors.white)));
+    Widget _banner(String t, Color c) => Container(padding: const EdgeInsets.all(10), margin: const EdgeInsets.symmetric(horizontal: 8), decoration: BoxDecoration(color: c.withOpacity(0.95), borderRadius: BorderRadius.circular(8)), child: Row(mainAxisSize: MainAxisSize.min, children: [const Icon(Icons.warning, color: Colors.white), const SizedBox(width: 8), Flexible(child: Text(t, style: const TextStyle(color: Colors.white))) ]));
+  }
+
+  // Preview mapping
+  Size? _previewSize;
+  Size? _lastImageSize;
+  Offset? _leftEyePreview;
+  Offset? _rightEyePreview;
+
+  // Measurements
+  bool _measuring = false;
+  final List<Map<String, dynamic>> _measurements = [];
+  bool _noBlinkAlerted = false;
+  bool _headTiltAlerted = false;
+
+  DateTime? _eyesClosedSince;
+  bool _eyesClosed = false;
+  DateTime? _lastBlinkTime;
+  DateTime? _headTiltSince;
+
+  @override
+  void dispose() {
+    _captureTimer?.cancel();
+    _captureTimer = null;
+    try {
+      _faceDetector?.close();
+    } catch (_) {}
+    try {
+      _controller?.dispose();
+    } catch (_) {}
+    super.dispose();
+  }
+
+  Future<void> _ensureInitialized() async {
+    if (_controller != null && _controller!.value.isInitialized) return;
+    if (!kIsWeb) {
+      final status = await Permission.camera.request();
+      if (!status.isGranted) return;
+    }
+    final cams = await availableCameras();
+    final cam = cams.firstWhere((c) => c.lensDirection == CameraLensDirection.front, orElse: () => cams.first);
+    _controller = CameraController(cam, ResolutionPreset.medium, enableAudio: false);
+    await _controller!.initialize();
+
+    if (!kIsWeb) {
+      _faceDetector = FaceDetector(options: FaceDetectorOptions(
+        enableContours: true,
+        enableLandmarks: true,
+        enableClassification: true,
+        performanceMode: FaceDetectorMode.fast,
+      ));
+    } else {
+      _faceDetector = null;
+    }
+  }
+
+  Future<void> _startStream() async {
+    if (_streaming) return;
+    try {
+      await _ensureInitialized();
+    } catch (e) {
+      debugPrint('Camera init failed: $e');
+      return;
+    }
+    _streaming = true;
+    _captureTimer?.cancel();
+    _captureTimer = Timer.periodic(Duration(milliseconds: _captureIntervalMs), (_) async {
+      if (!_streaming) return;
+      if (_isDetecting) return;
+      await _captureAndDetect();
+    });
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _stopStream() async {
+    _streaming = false;
+    _captureTimer?.cancel();
+    _captureTimer = null;
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _captureAndDetect() async {
+    if (_controller == null || !_controller!.value.isInitialized) return;
+    _isDetecting = true;
+    try {
+      final file = await _controller!.takePicture();
+      _frames++;
+      final bytes = await file.readAsBytes();
+      _lastImageSize = await _decodeImageSize(bytes);
+
+      if (_faceDetector == null) return; // ML Kit not available on web
+      final input = InputImage.fromFilePath(file.path);
+      final faces = await _faceDetector!.processImage(input);
+      debugPrint('MY_DEBUG_FACE: faces=${faces.length} frames=$_frames');
+      if (faces.isNotEmpty) _processFace(faces.first);
+    } catch (e) {
+      debugPrint('capture error: $e');
+    } finally {
+      _isDetecting = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<Size?> _decodeImageSize(Uint8List bytes) async {
+    try {
+      final c = Completer<ui.Image>();
+      ui.decodeImageFromList(bytes, (img) => c.complete(img));
+      final img = await c.future;
+      return Size(img.width.toDouble(), img.height.toDouble());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _processFace(Face f) {
+    final leftLm = f.landmarks[FaceLandmarkType.leftEye];
+    final rightLm = f.landmarks[FaceLandmarkType.rightEye];
+
+    if (leftLm != null && _lastImageSize != null && _previewSize != null) {
+      _leftEyePreview = _mapToPreview(Offset(leftLm.position.x.toDouble(), leftLm.position.y.toDouble()));
+    } else {
+      _leftEyePreview = null;
+    }
+    if (rightLm != null && _lastImageSize != null && _previewSize != null) {
+      _rightEyePreview = _mapToPreview(Offset(rightLm.position.x.toDouble(), rightLm.position.y.toDouble()));
+    } else {
+      _rightEyePreview = null;
+    }
+
+    final lop = f.leftEyeOpenProbability;
+    final rop = f.rightEyeOpenProbability;
+    bool? closed;
+    if (lop != null && rop != null) closed = ((lop + rop) / 2.0) < 0.5;
+    else if (lop != null) closed = lop < 0.5;
+    else if (rop != null) closed = rop < 0.5;
+
+    final now = DateTime.now();
+    if (closed == true) {
+      if (!_eyesClosed) {
+        _eyesClosed = true;
+        _eyesClosedSince = now;
+      }
+    } else if (closed == false) {
+      if (_eyesClosed && _eyesClosedSince != null) {
+        final dur = now.difference(_eyesClosedSince!).inMilliseconds;
+        _measurements.add({'ts': now.toIso8601String(), 'event': 'blink', 'duration_ms': dur, 'frame': _frames});
+        _lastBlinkTime = now;
+        _noBlinkAlerted = false;
+      }
+      _eyesClosed = false;
+      _eyesClosedSince = null;
+    }
+
+    // Head tilt alert
+    final roll = f.headEulerAngleZ;
+    final pitch = f.headEulerAngleX;
+    bool tilted = false;
+    if (roll != null && roll.abs() >= _headTiltAngleThresholdDeg) tilted = true;
+    if (pitch != null && pitch.abs() >= _headTiltAngleThresholdDeg) tilted = true;
+    if (tilted) {
+      if (_headTiltSince == null) _headTiltSince = now;
+      else {
+        final dur = now.difference(_headTiltSince!).inMilliseconds;
+        if (!_headTiltAlerted && dur >= _headTiltSustainedMs) {
+          _headTiltAlerted = true;
+          try { HapticFeedback.vibrate(); } catch (_) {}
+          _measurements.add({'ts': now.toIso8601String(), 'event': 'head_tilt', 'roll': roll, 'pitch': pitch, 'frame': _frames});
+        }
+      }
+    } else {
+      _headTiltSince = null;
+      _headTiltAlerted = false;
+    }
+
+    // No-blink detection
+    bool shouldNoBlink = false;
+    if (_lastBlinkTime != null) {
+      final since = now.difference(_lastBlinkTime!).inMilliseconds;
+      if (since >= _noBlinkThresholdMs && !_noBlinkAlerted) shouldNoBlink = true;
+    } else if (_frames * _captureIntervalMs >= _noBlinkThresholdMs && !_noBlinkAlerted) {
+      shouldNoBlink = true;
+    }
+    if (shouldNoBlink) {
+      _noBlinkAlerted = true;
+      try { HapticFeedback.vibrate(); } catch (_) {}
+      _measurements.add({'ts': now.toIso8601String(), 'event': 'no_blink', 'frame': _frames});
+    }
+  }
+
+  Offset _mapToPreview(Offset imgPt) {
+    final wImg = _lastImageSize!.width;
+    final hImg = _lastImageSize!.height;
+    final wDst = _previewSize!.width;
+    final hDst = _previewSize!.height;
+    double x = (imgPt.dx / wImg) * wDst;
+    double y = (imgPt.dy / hImg) * hDst;
+    if (_controller?.description.lensDirection == CameraLensDirection.front) x = wDst - x;
+    return Offset(x, y);
+  }
+
+  Future<void> _exportCsv() async {
+    if (_measurements.isEmpty) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No hay muestras')));
+      return;
+    }
+    final sb = StringBuffer();
+    sb.writeln('ts,event,frame,info');
+    for (final m in _measurements) sb.writeln('${m['ts']},${m['event']},${m['frame'] ?? ''},"${m.toString()}"');
+    final dir = await getTemporaryDirectory();
+    final out = File('${dir.path}/eye_measurements_${DateTime.now().toIso8601String().replaceAll(':', '-')}.csv');
+    await out.writeAsString(sb.toString());
+    try { await Clipboard.setData(ClipboardData(text: out.path)); } catch (_) {}
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Exportado: ${out.path}')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Eye Tracking')),
+      body: _controller == null || !_controller!.value.isInitialized
+          ? Center(child: ElevatedButton(onPressed: _startStream, child: const Text('Iniciar')))
+          : LayoutBuilder(builder: (context, bc) {
+              final s = Size(bc.maxWidth, bc.maxHeight);
+              if (_previewSize == null || _previewSize != s) _previewSize = s;
+              return Stack(fit: StackFit.expand, children: [
+                CameraPreview(_controller!),
+                if (_leftEyePreview != null) Positioned(left: _leftEyePreview!.dx - 8, top: _leftEyePreview!.dy - 8, child: _dot(Colors.green)),
+                if (_rightEyePreview != null) Positioned(left: _rightEyePreview!.dx - 8, top: _rightEyePreview!.dy - 8, child: _dot(Colors.blue)),
+                if (_headTiltAlerted) Positioned(left: 16, right: 16, top: 16, child: _banner('Alerta: inclinación de cabeza', Colors.redAccent)),
+                if (_noBlinkAlerted) Align(alignment: const Alignment(0, -0.15), child: _banner('Alerta: no se han detectado parpadeos', Colors.deepOrangeAccent)),
+                Positioned(left: 12, top: 12, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('Streaming: ${_streaming ? 'ON' : 'OFF'}', style: const TextStyle(color: Colors.white)), Text('Frames: $_frames', style: const TextStyle(color: Colors.white))])),
+              ]);
+            }),
+      floatingActionButton: Row(mainAxisSize: MainAxisSize.min, children: [
+        FloatingActionButton(onPressed: () async { if (_streaming) await _stopStream(); else await _startStream(); }, child: Icon(_streaming ? Icons.pause : Icons.play_arrow)),
+        const SizedBox(width: 8),
+        FloatingActionButton(onPressed: () { setState(() => _measuring = !_measuring); }, backgroundColor: _measuring ? Colors.red : null, child: Icon(_measuring ? Icons.stop : Icons.fiber_manual_record)),
+        const SizedBox(width: 8),
+        FloatingActionButton(onPressed: _exportCsv, child: const Icon(Icons.share)),
+      ]),
+    );
+  }
+
+  Widget _dot(Color c) => Container(width: 16, height: 16, decoration: BoxDecoration(color: c.withOpacity(0.9), shape: BoxShape.circle, border: Border.all(color: Colors.white)));
+  Widget _banner(String t, Color c) => Container(padding: const EdgeInsets.all(10), margin: const EdgeInsets.symmetric(horizontal: 8), decoration: BoxDecoration(color: c.withOpacity(0.95), borderRadius: BorderRadius.circular(8)), child: Row(mainAxisSize: MainAxisSize.min, children: [const Icon(Icons.warning, color: Colors.white), const SizedBox(width: 8), Flexible(child: Text(t, style: const TextStyle(color: Colors.white))) ]));
+}
+
+// Minimal, clean implementation of the EyeTrackingPage.
+class EyeTrackingPage extends StatefulWidget {
+  const EyeTrackingPage({super.key});
+
+  @override
+  State<EyeTrackingPage> createState() => _EyeTrackingPageState();
+}
+
+class _EyeTrackingPageState extends State<EyeTrackingPage> {
+  CameraController? _controller;
+  FaceDetector? _faceDetector;
+
+  bool _streaming = false;
+  bool _isDetecting = false;
+  Timer? _captureTimer;
+  int _frames = 0;
+
+  final int _captureIntervalMs = 400;
+  final int _blinkMinClosedMs = 120;
+  final double _headTiltAngleThresholdDeg = 7.0;
+  final int _headTiltSustainedMs = 800;
+  final int _noBlinkThresholdMs = 12000;
+
+  Size? _previewSize;
+  Size? _lastImageSize;
+  Offset? _leftEyePreview;
+  Offset? _rightEyePreview;
+
+  bool _measuring = false;
+  final List<Map<String, dynamic>> _measurements = [];
+  bool _noBlinkAlerted = false;
+  bool _headTiltAlerted = false;
+
+  DateTime? _eyesClosedSince;
+  bool _eyesClosed = false;
+  DateTime? _lastBlinkTime;
+
+  DateTime? _headTiltSince;
+
+  @override
+  void dispose() {
+    _captureTimer?.cancel();
+    _captureTimer = null;
+    try {
+      _faceDetector?.close();
+    } catch (_) {}
+    try {
+      _controller?.dispose();
+    } catch (_) {}
+    super.dispose();
+  }
+
+  Future<void> _ensureInitialized() async {
+    if (_controller != null && _controller!.value.isInitialized) return;
+
+    if (!kIsWeb) {
+      final status = await Permission.camera.request();
+      if (!status.isGranted) return;
+    }
+
+    final cams = await availableCameras();
+    final cam = cams.firstWhere((c) => c.lensDirection == CameraLensDirection.front, orElse: () => cams.first);
+    _controller = CameraController(cam, ResolutionPreset.medium, enableAudio: false);
+    await _controller!.initialize();
+
+    if (!kIsWeb) {
+      _faceDetector = FaceDetector(options: FaceDetectorOptions(
+        enableContours: true,
+        enableLandmarks: true,
+        enableClassification: true,
+        performanceMode: FaceDetectorMode.fast,
+      ));
+    } else {
+      _faceDetector = null;
+    }
+  }
+
+  Future<void> _startStream() async {
+    if (_streaming) return;
+    try {
+      await _ensureInitialized();
+    } catch (e) {
+      debugPrint('Camera init failed: $e');
+      return;
+    }
+    _streaming = true;
+    _captureTimer?.cancel();
+    _captureTimer = Timer.periodic(Duration(milliseconds: _captureIntervalMs), (_) async {
+      if (!_streaming) return;
+      if (_isDetecting) return;
+      await _captureAndDetect();
+    });
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _stopStream() async {
+    _streaming = false;
+    _captureTimer?.cancel();
+    _captureTimer = null;
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _captureAndDetect() async {
+    if (_controller == null || !_controller!.value.isInitialized) return;
+    _isDetecting = true;
+    try {
+      final file = await _controller!.takePicture();
+      _frames++;
+      final bytes = await file.readAsBytes();
+      _lastImageSize = await _decodeImageSize(bytes);
+
+      if (_faceDetector == null) return;
+      final input = InputImage.fromFilePath(file.path);
+      final faces = await _faceDetector!.processImage(input);
+      debugPrint('MY_DEBUG_FACE: faces=${faces.length} frames=$_frames');
+      if (faces.isNotEmpty) _processFace(faces.first, bytes);
+    } catch (e) {
+      debugPrint('capture error: $e');
+    } finally {
+      _isDetecting = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<Size?> _decodeImageSize(Uint8List bytes) async {
+    try {
+      final c = Completer<ui.Image>();
+      ui.decodeImageFromList(bytes, (img) => c.complete(img));
+      final img = await c.future;
+      return Size(img.width.toDouble(), img.height.toDouble());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _processFace(Face f, Uint8List bytes) {
+    final leftLm = f.landmarks[FaceLandmarkType.leftEye];
+    final rightLm = f.landmarks[FaceLandmarkType.rightEye];
+    if (leftLm != null && _lastImageSize != null && _previewSize != null) {
+      _leftEyePreview = _mapToPreview(Offset(leftLm.position.x.toDouble(), leftLm.position.y.toDouble()));
+    } else {
+      _leftEyePreview = null;
+    }
+    if (rightLm != null && _lastImageSize != null && _previewSize != null) {
+      _rightEyePreview = _mapToPreview(Offset(rightLm.position.x.toDouble(), rightLm.position.y.toDouble()));
+    } else {
+      _rightEyePreview = null;
+    }
+
+    final lop = f.leftEyeOpenProbability;
+    final rop = f.rightEyeOpenProbability;
+    bool? closed;
+    if (lop != null && rop != null) closed = ((lop + rop) / 2.0) < _eyeClosedThreshold;
+    else if (lop != null) closed = lop < _eyeClosedThreshold;
+    else if (rop != null) closed = rop < _eyeClosedThreshold;
+
+    final now = DateTime.now();
+    if (closed == true) {
+      if (!_eyesClosed) {
+        _eyesClosed = true;
+        _eyesClosedSince = now;
+      }
+    } else if (closed == false) {
+      if (_eyesClosed && _eyesClosedSince != null) {
+        final dur = now.difference(_eyesClosedSince!).inMilliseconds;
+        _measurements.add({'ts': now.toIso8601String(), 'event': 'blink', 'duration_ms': dur, 'frame': _frames});
+        _lastBlinkTime = now;
+        _noBlinkAlerted = false;
+      }
+      _eyesClosed = false;
+      _eyesClosedSince = null;
+    }
+
+    final roll = f.headEulerAngleZ;
+    final roll = f.headEulerAngleZ;
+    final pitch = f.headEulerAngleX;
+    bool tilted = false;
+    if (roll != null && roll.abs() >= _headTiltAngleThresholdDeg) tilted = true;
+    if (pitch != null && pitch.abs() >= _headTiltAngleThresholdDeg) tilted = true;
+    if (tilted) {
+      if (_headTiltSince == null) _headTiltSince = now;
+      else {
+        final dur = now.difference(_headTiltSince!).inMilliseconds;
+        if (!_headTiltAlerted && dur >= _headTiltSustainedMs) {
+          _headTiltAlerted = true;
+          try { HapticFeedback.vibrate(); } catch (_) {}
+          _measurements.add({'ts': now.toIso8601String(), 'event': 'head_tilt', 'roll': roll, 'pitch': pitch, 'frame': _frames});
+        }
+      }
+    } else {
+      _headTiltSince = null;
+      _headTiltAlerted = false;
+    }
+
+    bool shouldNoBlink = false;
+    if (_lastBlinkTime != null) {
+      final since = now.difference(_lastBlinkTime!).inMilliseconds;
+      if (since >= _noBlinkThresholdMs && !_noBlinkAlerted) shouldNoBlink = true;
+    } else if (_frames * _captureIntervalMs >= _noBlinkThresholdMs && !_noBlinkAlerted) {
+      shouldNoBlink = true;
+    }
+    if (shouldNoBlink) {
+      _noBlinkAlerted = true;
+      try { HapticFeedback.vibrate(); } catch (_) {}
+      _measurements.add({'ts': now.toIso8601String(), 'event': 'no_blink', 'frame': _frames});
+      debugPrint('MY_DEBUG_FACE: no_blink at frames=$_frames');
+    }
+  }
+
+  Offset _mapToPreview(Offset imgPt) {
+    final wImg = _lastImageSize!.width;
+    final hImg = _lastImageSize!.height;
+    final wDst = _previewSize!.width;
+    final hDst = _previewSize!.height;
+    double x = (imgPt.dx / wImg) * wDst;
+    double y = (imgPt.dy / hImg) * hDst;
+    if (_controller?.description.lensDirection == CameraLensDirection.front) x = wDst - x;
+    return Offset(x, y);
+  }
+
+  Future<void> _exportCsv() async {
+    if (_measurements.isEmpty) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No hay muestras')));
+      return;
+    }
+    final sb = StringBuffer();
+    sb.writeln('ts,event,frame,info');
+    for (final m in _measurements) sb.writeln('${m['ts']},${m['event']},${m['frame'] ?? ''},"${m.toString()}"');
+    final dir = await getTemporaryDirectory();
+    final out = File('${dir.path}/eye_measurements_${DateTime.now().toIso8601String().replaceAll(':', '-')}.csv');
+    await out.writeAsString(sb.toString());
+    try { await Clipboard.setData(ClipboardData(text: out.path)); } catch (_) {}
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Exportado: ${out.path}')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Eye Tracking')),
+      body: _controller == null || !_controller!.value.isInitialized
+          ? Center(child: ElevatedButton(onPressed: _startStream, child: const Text('Iniciar')))
+          : LayoutBuilder(builder: (context, bc) {
+              final s = Size(bc.maxWidth, bc.maxHeight);
+              if (_previewSize == null || _previewSize != s) _previewSize = s;
+              return Stack(fit: StackFit.expand, children: [
+                CameraPreview(_controller!),
+                if (_leftEyePreview != null) Positioned(left: _leftEyePreview!.dx - 8, top: _leftEyePreview!.dy - 8, child: _dot(Colors.green)),
+                if (_rightEyePreview != null) Positioned(left: _rightEyePreview!.dx - 8, top: _rightEyePreview!.dy - 8, child: _dot(Colors.blue)),
+                if (_headTiltAlerted) Positioned(left: 16, right: 16, top: 16, child: _banner('Alerta: inclinación de cabeza', Colors.redAccent)),
+                if (_noBlinkAlerted) Align(alignment: const Alignment(0, -0.15), child: _banner('Alerta: no se han detectado parpadeos', Colors.deepOrangeAccent)),
+                Positioned(left: 12, top: 12, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('Streaming: ${_streaming ? 'ON' : 'OFF'}', style: const TextStyle(color: Colors.white)), Text('Frames: $_frames', style: const TextStyle(color: Colors.white))])),
+              ]);
+            }),
+      floatingActionButton: Row(mainAxisSize: MainAxisSize.min, children: [
+        FloatingActionButton(onPressed: () async { if (_streaming) await _stopStream(); else await _startStream(); }, child: Icon(_streaming ? Icons.pause : Icons.play_arrow)),
+        const SizedBox(width: 8),
+        FloatingActionButton(onPressed: () { setState(() => _measuring = !_measuring); }, backgroundColor: _measuring ? Colors.red : null, child: Icon(_measuring ? Icons.stop : Icons.fiber_manual_record)),
+        const SizedBox(width: 8),
+        FloatingActionButton(onPressed: _exportCsv, child: const Icon(Icons.share)),
+      ]),
+    );
+  }
+
+  Widget _dot(Color c) => Container(width: 16, height: 16, decoration: BoxDecoration(color: c.withOpacity(0.9), shape: BoxShape.circle, border: Border.all(color: Colors.white)));
+  Widget _banner(String t, Color c) => Container(padding: const EdgeInsets.all(10), margin: const EdgeInsets.symmetric(horizontal: 8), decoration: BoxDecoration(color: c.withOpacity(0.95), borderRadius: BorderRadius.circular(8)), child: Row(mainAxisSize: MainAxisSize.min, children: [const Icon(Icons.warning, color: Colors.white), const SizedBox(width: 8), Flexible(child: Text(t, style: const TextStyle(color: Colors.white))) ]));
+}
+
+// A single, clean implementation of the eye-tracking screen.
+// Keeps core functions: camera init, periodic capture, ML Kit face detection,
+// blink/head-tilt/no-blink alerts, overlay markers, and CSV export.
+class EyeTrackingPage extends StatefulWidget {
+  const EyeTrackingPage({super.key});
+
+  @override
+  State<EyeTrackingPage> createState() => _EyeTrackingPageState();
+}
+
+class _EyeTrackingPageState extends State<EyeTrackingPage> {
+ 
+  // Clean, single-file eye-tracking screen.
+  // Features: camera init, periodic capture (takePicture), ML Kit face detection,
+  // blink/head-tilt/no-blink alerts (haptic + visual), simple overlay markers,
+  // and CSV export of recorded events.
+  class EyeTrackingPage extends StatefulWidget {
+    const EyeTrackingPage({super.key});
+
+    @override
+    State<EyeTrackingPage> createState() => _EyeTrackingPageState();
+  }
+
+  class _EyeTrackingPageState extends State<EyeTrackingPage> {
+    CameraController? controller;
+    FaceDetector? faceDetector;
+
+    bool streaming = false;
+    bool isDetecting = false;
+    Timer? captureTimer;
+    int frames = 0;
+
+    // thresholds (tweakable)
+    final int captureIntervalMs = 400;
+    final int blinkMinClosedMs = 120;
+    final double headTiltAngleThresholdDeg = 3.0;
+    final int noBlinkThresholdMs = 12000;
+
+    // preview/mapping
+    Size? previewSize;
+    Size? lastImageSize;
+    Offset? leftEyePreview;
+    Offset? rightEyePreview;
+
+    // measurements & alerts
+    bool measuring = false;
+    final List<Map<String, dynamic>> measurements = [];
+    bool noBlinkAlerted = false;
+    bool headTiltAlerted = false;
+
+    DateTime? eyesClosedSince;
+    bool eyesClosed = false;
+    DateTime? lastBlinkTime;
+
+    @override
+    void dispose() {
+      captureTimer?.cancel();
+      try {
+        faceDetector?.close();
+      } catch (_) {}
+      try {
+        controller?.dispose();
+      } catch (_) {}
+      super.dispose();
+    }
+
+    Future<void> ensureInitialized() async {
+      if (controller != null && controller!.value.isInitialized) return;
+
+      if (!kIsWeb) {
+        final status = await Permission.camera.request();
+        if (!status.isGranted) return;
+      }
+
+      final cams = await availableCameras();
+      final cam = cams.firstWhere((c) => c.lensDirection == CameraLensDirection.front, orElse: () => cams.first);
+      controller = CameraController(cam, ResolutionPreset.medium, enableAudio: false);
+      await controller!.initialize();
+
+      if (!kIsWeb) {
+        faceDetector = FaceDetector(options: FaceDetectorOptions(
+          enableContours: true,
+          enableLandmarks: true,
+          enableClassification: true,
+          performanceMode: FaceDetectorMode.fast,
+        ));
+      } else {
+        faceDetector = null;
+      }
+    }
+
+    Future<void> startStream() async {
+      if (streaming) return;
+      try {
+        await ensureInitialized();
+      } catch (e) {
+        debugPrint('init error: $e');
+        return;
+      }
+      streaming = true;
+      captureTimer?.cancel();
+      captureTimer = Timer.periodic(Duration(milliseconds: captureIntervalMs), (_) async {
+        if (!streaming) return;
+        if (isDetecting) return;
+        await captureAndDetect();
+      });
+      if (mounted) setState(() {});
+    }
+
+    Future<void> stopStream() async {
+      streaming = false;
+      captureTimer?.cancel();
+      captureTimer = null;
+      if (mounted) setState(() {});
+    }
+
+    Future<void> captureAndDetect() async {
+      if (controller == null || !controller!.value.isInitialized) return;
+      isDetecting = true;
+      try {
+        final file = await controller!.takePicture();
+        frames++;
+        final bytes = await file.readAsBytes();
+        lastImageSize = await decodeImageSize(bytes);
+
+        if (faceDetector == null) return;
+        final input = InputImage.fromFilePath(file.path);
+        final faces = await faceDetector!.processImage(input);
+        debugPrint('MY_DEBUG_FACE: faces=${faces.length} frames=$frames');
+        if (faces.isNotEmpty) processFace(faces.first);
+      } catch (e) {
+        debugPrint('capture error: $e');
+      } finally {
+        isDetecting = false;
+        if (mounted) setState(() {});
+      }
+    }
+
+    Future<Size?> decodeImageSize(Uint8List bytes) async {
+      try {
+        final c = Completer<ui.Image>();
+        ui.decodeImageFromList(bytes, (img) => c.complete(img));
+        final img = await c.future;
+        return Size(img.width.toDouble(), img.height.toDouble());
+      } catch (_) {
+        return null;
+      }
+    }
+
+    void processFace(Face f) {
+      final leftLm = f.landmarks[FaceLandmarkType.leftEye];
+      final rightLm = f.landmarks[FaceLandmarkType.rightEye];
+      if (leftLm != null && lastImageSize != null && previewSize != null) {
+        leftEyePreview = mapToPreview(Offset(leftLm.position.x.toDouble(), leftLm.position.y.toDouble()));
+      } else {
+        leftEyePreview = null;
+      }
+      if (rightLm != null && lastImageSize != null && previewSize != null) {
+        rightEyePreview = mapToPreview(Offset(rightLm.position.x.toDouble(), rightLm.position.y.toDouble()));
+      } else {
+        rightEyePreview = null;
+      }
+
+      final lop = f.leftEyeOpenProbability;
+      final rop = f.rightEyeOpenProbability;
+      bool? closed;
+      if (lop != null && rop != null) {
+        closed = ((lop + rop) / 2.0) < 0.5;
+      } else if (lop != null) closed = lop < 0.5;
+      else if (rop != null) closed = rop < 0.5;
+
+      final now = DateTime.now();
+      if (closed == true) {
+        if (!eyesClosed) {
+          eyesClosed = true;
+          eyesClosedSince = now;
+        }
+      } else if (closed == false) {
+        if (eyesClosed && eyesClosedSince != null) {
+          final dur = now.difference(eyesClosedSince!).inMilliseconds;
+          measurements.add({'ts': now.toIso8601String(), 'event': 'blink', 'duration_ms': dur, 'frame': frames});
+          lastBlinkTime = now;
+          noBlinkAlerted = false;
+        }
+        eyesClosed = false;
+        eyesClosedSince = null;
+      }
+
+      final roll = f.headEulerAngleZ;
+      final pitch = f.headEulerAngleX;
+      bool tilted = false;
+      if (roll != null && roll.abs() >= headTiltAngleThresholdDeg) tilted = true;
+      if (pitch != null && pitch.abs() >= headTiltAngleThresholdDeg) tilted = true;
+      if (tilted && !headTiltAlerted) {
+        headTiltAlerted = true;
+        try { HapticFeedback.vibrate(); } catch (_) {}
+        measurements.add({'ts': now.toIso8601String(), 'event': 'head_tilt', 'roll': roll, 'pitch': pitch, 'frame': frames});
+      }
+      if (!tilted) headTiltAlerted = false;
+
+      bool shouldNoBlink = false;
+      if (_lastBlinkTime != null) {
+        final since = now.difference(_lastBlinkTime!).inMilliseconds;
+        if (since >= _noBlinkThresholdMs && !_noBlinkAlerted) shouldNoBlink = true;
+      } else if (_frames * _captureIntervalMs >= _noBlinkThresholdMs && !_noBlinkAlerted) {
+        shouldNoBlink = true;
+      }
+      if (shouldNoBlink) {
+        _noBlinkAlerted = true;
+        try { HapticFeedback.vibrate(); } catch (_) {}
+        _measurements.add({'ts': now.toIso8601String(), 'event': 'no_blink', 'frame': _frames});
+      }
+    }
+
+    Offset mapToPreview(Offset imgPt) {
+      final wImg = lastImageSize!.width;
+      final hImg = lastImageSize!.height;
+      final wDst = previewSize!.width;
+      final hDst = previewSize!.height;
+      double x = (imgPt.dx / wImg) * wDst;
+      double y = (imgPt.dy / hImg) * hDst;
+      if (controller?.description.lensDirection == CameraLensDirection.front) x = wDst - x;
+      return Offset(x, y);
+    }
+
+    Future<void> exportCsv() async {
+      if (measurements.isEmpty) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No hay muestras')));
+        return;
+      }
+      final sb = StringBuffer();
+      sb.writeln('ts,event,frame,info');
+      for (final m in measurements) {
+        sb.writeln('${m['ts']},${m['event']},${m['frame'] ?? ''},"${m.toString()}"');
+      }
+      final dir = await getTemporaryDirectory();
+      final out = File('${dir.path}/eye_measurements_${DateTime.now().toIso8601String().replaceAll(':','-')}.csv');
+      await out.writeAsString(sb.toString());
+      try { await Clipboard.setData(ClipboardData(text: out.path)); } catch (_) {}
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Exportado: ${out.path}')));
+    }
+
+    @override
+    Widget build(BuildContext context) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Eye Tracking')),
+        body: controller == null || !controller!.value.isInitialized
+            ? Center(child: ElevatedButton(onPressed: startStream, child: const Text('Iniciar')))
+            : LayoutBuilder(builder: (context, bc) {
+                final s = Size(bc.maxWidth, bc.maxHeight);
+                if (previewSize == null || previewSize != s) previewSize = s;
+                return Stack(fit: StackFit.expand, children: [
+                  CameraPreview(controller!),
+                  if (leftEyePreview != null) Positioned(left: leftEyePreview!.dx - 8, top: leftEyePreview!.dy - 8, child: dot(Colors.green)),
+                  if (rightEyePreview != null) Positioned(left: rightEyePreview!.dx - 8, top: rightEyePreview!.dy - 8, child: dot(Colors.blue)),
+                  if (headTiltAlerted) Positioned(left: 16, right: 16, top: 16, child: banner('Alerta: inclinación de cabeza', Colors.redAccent)),
+                  if (noBlinkAlerted) Align(alignment: Alignment(0, -0.2), child: banner('Alerta: no se han detectado parpadeos', Colors.deepOrangeAccent)),
+                  Positioned(left: 12, top: 12, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('Streaming: ${streaming ? 'ON' : 'OFF'}', style: const TextStyle(color: Colors.white)), Text('Frames: $frames', style: const TextStyle(color: Colors.white))])),
+                ]);
+              }),
+        floatingActionButton: Row(mainAxisSize: MainAxisSize.min, children: [
+          FloatingActionButton(onPressed: () async { if (streaming) {
+            await stopStream();
+          } else {
+            await startStream();
+          } }, child: Icon(streaming ? Icons.pause : Icons.play_arrow)),
+          const SizedBox(width: 8),
+          FloatingActionButton(onPressed: () { setState(() => measuring = !measuring); }, backgroundColor: measuring ? Colors.red : null, child: Icon(measuring ? Icons.stop : Icons.fiber_manual_record)),
+          const SizedBox(width: 8),
+          FloatingActionButton(onPressed: exportCsv, child: const Icon(Icons.share)),
+        ]),
+      );
+    }
+
+    Widget dot(Color c) => Container(width: 16, height: 16, decoration: BoxDecoration(color: c.withOpacity(0.9), shape: BoxShape.circle, border: Border.all(color: Colors.white)));
+    Widget banner(String t, Color c) => Container(padding: const EdgeInsets.all(10), margin: const EdgeInsets.symmetric(horizontal: 8), decoration: BoxDecoration(color: c.withOpacity(0.95), borderRadius: BorderRadius.circular(8)), child: Row(mainAxisSize: MainAxisSize.min, children: [const Icon(Icons.warning, color: Colors.white), const SizedBox(width: 8), Flexible(child: Text(t, style: const TextStyle(color: Colors.white))) ]));
+  }
+  }
+
+  Future<void> _startStream() async {
+    if (_streaming) return;
+    try {
+      await _ensureInitialized();
+    } catch (e) {
+      debugPrint('Camera init failed: $e');
+      return;
+    }
+
+    _streaming = true;
+    _captureTimer?.cancel();
+    _captureTimer = Timer.periodic(Duration(milliseconds: _captureIntervalMs), (_) async {
+      if (!_streaming) return;
+      if (_isDetecting) return;
+      await _captureAndDetect();
+    });
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _stopStream() async {
+    _streaming = false;
+    _captureTimer?.cancel();
+    _captureTimer = null;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _captureTimer?.cancel();
+    _captureTimer = null;
+    try {
+      _faceDetector?.close();
+    } catch (_) {}
+    try {
+      _controller?.dispose();
+    } catch (_) {}
+    super.dispose();
+  }
+
+  Future<void> _captureAndDetect() async {
+    if (_controller == null || !_streaming) return;
+    _isDetecting = true;
+    try {
+      final file = await _controller!.takePicture();
+      _frames++;
+      final bytes = await file.readAsBytes();
+      _lastImageSize = await _decodeImageSize(bytes);
+
+      if (_faceDetector == null) return; // ML Kit not available on web
+
+      final input = InputImage.fromFilePath(file.path);
+      final faces = await _faceDetector!.processImage(input);
+      debugPrint('MY_DEBUG_FACE: detected=${faces.length} frames=$_frames');
+
+      if (faces.isNotEmpty) {
+        final f = faces.first;
+        _processFace(f);
+      }
+    } catch (e) {
+      debugPrint('capture/detect error: $e');
+    } finally {
+      _isDetecting = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<Size?> _decodeImageSize(Uint8List bytes) async {
+    try {
+      final compl = Completer<ui.Image>();
+      ui.decodeImageFromList(bytes, (img) => compl.complete(img));
+      final img = await compl.future;
+      return Size(img.width.toDouble(), img.height.toDouble());
+    } catch (e) {
+      return null;
+    }
+  }
+
+  void _processFace(Face f) {
+    // map landmarks
+    final leftLm = f.landmarks[FaceLandmarkType.leftEye];
+    final rightLm = f.landmarks[FaceLandmarkType.rightEye];
+    if (leftLm != null) {
+      _leftEyeImage = Offset(leftLm.position.x.toDouble(), leftLm.position.y.toDouble());
+    } else {
+      _leftEyeImage = null;
+    }
+    if (rightLm != null) {
+      _rightEyeImage = Offset(rightLm.position.x.toDouble(), rightLm.position.y.toDouble());
+    } else {
+      _rightEyeImage = null;
+    }
+
+    if (_lastImageSize != null && _previewSize != null) {
+      _leftEyePreview = _leftEyeImage != null ? _mapToPreview(_leftEyeImage!) : null;
+      _rightEyePreview = _rightEyeImage != null ? _mapToPreview(_rightEyeImage!) : null;
+    }
+
+    // eyes open probabilities
+    final lop = f.leftEyeOpenProbability;
+    final rop = f.rightEyeOpenProbability;
+    bool? closed;
+    if (lop != null && rop != null) {
+      closed = ((lop + rop) / 2.0) < 0.5;
+    } else if (lop != null) closed = lop < 0.5;
+    else if (rop != null) closed = rop < 0.5;
+
+    final now = DateTime.now();
+    if (closed == true) {
+      if (!_eyesClosed) {
+        _eyesClosed = true;
+        _eyesClosedSince = now;
+        _vibratedForClose = false;
+      } else {
+        final dur = _eyesClosedSince != null ? now.difference(_eyesClosedSince!).inMilliseconds : 0;
+        if (!_vibratedForClose && dur >= blinkMinClosedMs) {
+          try { HapticFeedback.mediumImpact(); } catch (_) {}
+          _vibratedForClose = true;
+          _measurements.add({'ts': now.toIso8601String(), 'event': 'eyes_closed', 'duration_ms': dur});
+        }
+      }
+    } else if (closed == false) {
+      if (_eyesClosed && _eyesClosedSince != null) {
+        final dur = now.difference(_eyesClosedSince!).inMilliseconds;
+        _measurements.add({'ts': now.toIso8601String(), 'event': 'blink', 'duration_ms': dur});
+        _lastBlinkTime = now;
+        _noBlinkAlerted = false;
+      }
+      _eyesClosed = false;
+      _eyesClosedSince = null;
+      _vibratedForClose = false;
+    }
+
+    // head tilt (simple Euler check if available)
+    final roll = f.headEulerAngleZ;
+    final pitch = f.headEulerAngleX;
+    bool tilted = false;
+    if (roll != null && roll.abs() >= headTiltAngleThresholdDeg) tilted = true;
+    if (pitch != null && pitch.abs() >= headTiltAngleThresholdDeg) tilted = true;
+    if (tilted) {
+      if (_headTiltSince == null) {
+        _headTiltSince = now;
+      } else {
+        final dur = now.difference(_headTiltSince!).inMilliseconds;
+        if (!_headTiltAlerted && dur >= headTiltSustainedMs) {
+          _headTiltAlerted = true;
+          try { HapticFeedback.vibrate(); } catch (_) {}
+          _measurements.add({'ts': now.toIso8601String(), 'event': 'head_tilt', 'angle_roll': roll, 'angle_pitch': pitch, 'duration_ms': dur});
+        }
+      }
+    } else {
+      _headTiltSince = null;
+      _headTiltAlerted = false;
+    }
+
+    // no-blink detection
+    bool shouldAlertNoBlink = false;
+    if (_lastBlinkTime != null) {
+      final since = now.difference(_lastBlinkTime!).inMilliseconds;
+      if (since >= noBlinkThresholdMs && !_noBlinkAlerted) shouldAlertNoBlink = true;
+    } else {
+      if (_frames * _captureIntervalMs >= noBlinkThresholdMs && !_noBlinkAlerted) shouldAlertNoBlink = true;
+    }
+    if (shouldAlertNoBlink) {
+      _noBlinkAlerted = true;
+      try { HapticFeedback.vibrate(); } catch (_) {}
+      final sinceMs = _lastBlinkTime != null ? now.difference(_lastBlinkTime!).inMilliseconds : (_frames * _captureIntervalMs);
+      _measurements.add({'ts': now.toIso8601String(), 'event': 'no_blink', 'since_ms': sinceMs});
+    }
+  }
+
+  Offset _mapToPreview(Offset imgPt) {
+    // image coords -> preview coords (simple proportional mapping)
+    final wImg = _lastImageSize!.width;
+    final hImg = _lastImageSize!.height;
+    final wDst = _previewSize!.width;
+    final hDst = _previewSize!.height;
+    double x = (imgPt.dx / wImg) * wDst;
+    double y = (imgPt.dy / hImg) * hDst;
+    // mirror for front camera
+    if (_controller?.description.lensDirection == CameraLensDirection.front) x = wDst - x;
+    return Offset(x, y);
+  }
+
+  Future<void> _exportCsv() async {
+    if (_measurements.isEmpty) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No hay muestras para exportar')));
+      return;
+    }
+    final sb = StringBuffer();
+    sb.writeln('ts,event,frame,details');
+    for (final m in _measurements) {
+      sb.writeln('${m['ts']},${m['event']},${m['frame'] ?? ''},"${m.toString()}"');
+    }
+    final dir = await getTemporaryDirectory();
+    final out = File('${dir.path}/eye_measurements_${DateTime.now().toIso8601String().replaceAll(':','-')}.csv');
+    await out.writeAsString(sb.toString());
+    try { await Clipboard.setData(ClipboardData(text: out.path)); } catch (_) {}
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Exportado: ${out.path} (ruta copiada)')));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Eye Tracking')),
+      body: _controller == null || !_controller!.value.isInitialized
+          ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [const Icon(Icons.camera_alt, size: 64, color: Colors.grey), const SizedBox(height: 8), ElevatedButton(onPressed: () => _startStream(), child: const Text('Iniciar cámara'))]))
+          : LayoutBuilder(builder: (context, constraints) {
+              final size = Size(constraints.maxWidth, constraints.maxHeight);
+              if (_previewSize == null || _previewSize != size) _previewSize = size;
+              return Stack(fit: StackFit.expand, children: [
+                CameraPreview(_controller!),
+                if (_leftEyePreview != null) Positioned(left: _leftEyePreview!.dx - 8, top: _leftEyePreview!.dy - 8, child: _dot(Colors.green)),
+                if (_rightEyePreview != null) Positioned(left: _rightEyePreview!.dx - 8, top: _rightEyePreview!.dy - 8, child: _dot(Colors.blue)),
+                if (_headTiltAlerted) Positioned(left: 16, right: 16, top: 24, child: _banner('Alerta: inclinación de cabeza detectada', Colors.redAccent)),
+                if (_noBlinkAlerted) Positioned(left: 40, right: 40, top: 96, child: _banner('Alerta: no se han detectado parpadeos recientemente', Colors.deepOrangeAccent)),
+                Positioned(left: 12, top: 12, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('Streaming: ${_streaming ? 'ON' : 'OFF'}', style: const TextStyle(color: Colors.white)), Text('Frames: $_frames', style: const TextStyle(color: Colors.white))])),
+              ]);
+            }),
+      floatingActionButton: Row(mainAxisSize: MainAxisSize.min, children: [
+        FloatingActionButton(onPressed: () async { if (_streaming) {
+          await _stopStream();
+        } else {
+          await _startStream();
+        } }, child: Icon(_streaming ? Icons.pause : Icons.play_arrow)),
+        const SizedBox(width: 8),
+        FloatingActionButton(onPressed: () { setState(() { _measuring = !_measuring; }); }, backgroundColor: _measuring ? Colors.redAccent : null, child: Icon(_measuring ? Icons.stop : Icons.fiber_manual_record)),
+        const SizedBox(width: 8),
+        FloatingActionButton(onPressed: _exportCsv, child: const Icon(Icons.share)),
+      ]),
+    );
+  }
+
+  Widget _dot(Color c) => Container(width: 16, height: 16, decoration: BoxDecoration(color: c.withOpacity(0.9), shape: BoxShape.circle, border: Border.all(color: Colors.white)));
+
+  Widget _banner(String text, Color color) => Container(padding: const EdgeInsets.all(12), decoration: BoxDecoration(color: color.withOpacity(0.95), borderRadius: BorderRadius.circular(8)), child: Row(mainAxisSize: MainAxisSize.min, children: [const Icon(Icons.warning, color: Colors.white), const SizedBox(width: 8), Flexible(child: Text(text, style: const TextStyle(color: Colors.white))) ]));
+}
+
+class EyeTrackingPage extends StatefulWidget {
+  const EyeTrackingPage({super.key});
+
+
+                'angle_roll': effectiveRoll?.toStringAsFixed(2),
+                'angle_pitch': effectivePitch?.toStringAsFixed(2),
+                'duration_ms': dur,
+              });
+              debugPrint(
+                'Head tilt detected: dur=${dur}ms roll=$effectiveRoll pitch=$effectivePitch',
+              );
+            }
+          }
+        } else {
+          // not tilted: reset tracking
+          _headTiltSince = null;
+          _headTiltActive = false;
+          _headTiltAlerted = false;
+        }
+
+        // update mapped preview positions used for overlay and compute angles
+        _mappedLeftPreview = mappedLeft;
+        _mappedRightPreview = mappedRight;
+        if (mappedLeft != null && mappedRight != null) {
+          final dx = mappedRight.dx - mappedLeft.dx;
+          final dy = mappedRight.dy - mappedLeft.dy;
+          _eyeLineAngleDeg = math.atan2(dy, dx) * 180 / math.pi;
+          final mid = Offset(
+            (mappedLeft.dx + mappedRight.dx) / 2,
+            (mappedLeft.dy + mappedRight.dy) / 2,
+          );
+          if (_previewWidgetSize != null) {
+            final center = Offset(
+              _previewWidgetSize!.width / 2,
+              _previewWidgetSize!.height / 2,
+            );
+            final v = Offset(mid.dx - center.dx, mid.dy - center.dy);
+            _gazeAngleDeg = math.atan2(v.dy, v.dx) * 180 / math.pi;
+            // Gaze-down detection: if the midpoint of the eyes is below the
+            // center by a normalized threshold for a sustained duration,
+            // register an alert and vibrate.
+            final normY = v.dy / _previewWidgetSize!.height; // positive = down
+            final now = DateTime.now();
+            final isGazeDown = normY > gazeDownThresholdNorm;
+            if (isGazeDown) {
+              if (_gazeDownSince == null) {
+                _gazeDownSince = now;
+                _gazeDownActive = true;
+                _gazeDownAlerted = false;
+              } else {
+                final dur = now.difference(_gazeDownSince!).inMilliseconds;
+                if (dur >= gazeDownSustainedMs && !_gazeDownAlerted) {
+                  _gazeDownAlerted = true;
+                  try {
+                    HapticFeedback.vibrate();
+                  } catch (_) {}
+                  _measurements.add({
+                    'ts': now.toIso8601String(),
+                    'event': 'gaze_down',
+                    'normY': normY,
+                    'duration_ms': dur,
+                  });
+                  debugPrint('MY_DEBUG_FACE: gaze down alert normY=${normY.toStringAsFixed(3)} dur=${dur}ms');
+                }
+              }
+            } else {
+              _gazeDownSince = null;
+              _gazeDownActive = false;
+              _gazeDownAlerted = false;
+            }
+          } else {
+            _gazeAngleDeg = null;
+          }
+        } else if (mappedLeft != null || mappedRight != null) {
+          final single = mappedLeft ?? mappedRight!;
+          _mappedLeftPreview = single;
+          _mappedRightPreview = null;
+          if (_previewWidgetSize != null) {
+            final center = Offset(
+              _previewWidgetSize!.width / 2,
+              _previewWidgetSize!.height / 2,
+            );
+            final v = Offset(single.dx - center.dx, single.dy - center.dy);
+            _gazeAngleDeg = math.atan2(v.dy, v.dx) * 180 / math.pi;
+            _eyeLineAngleDeg = null;
+          }
+        } else {
+          _mappedLeftPreview = null;
+          _mappedRightPreview = null;
+          _eyeLineAngleDeg = null;
+          _gazeAngleDeg = null;
+        }
+
+        // --- No-blink detection: alert if we haven't recorded a blink recently ---
+        try {
+          final nowCheck = DateTime.now();
+          bool shouldAlertNoBlink = false;
+          if (_lastBlinkTime != null) {
+            final sinceLast = nowCheck.difference(_lastBlinkTime!).inMilliseconds;
+            if (sinceLast >= noBlinkThresholdMs && !_noBlinkAlerted) {
+              shouldAlertNoBlink = true;
+            }
+          } else {
+            // No blink recorded yet in this session: approximate by frames * interval
+            final approxMs = _frames * 400; // capture interval in ms
+            if (approxMs >= noBlinkThresholdMs && !_noBlinkAlerted) {
+              shouldAlertNoBlink = true;
+            }
+          }
+          if (shouldAlertNoBlink) {
+            _noBlinkAlerted = true;
+            try {
+              HapticFeedback.vibrate();
+            } catch (_) {}
+            final sinceMs = _lastBlinkTime != null
+                ? nowCheck.difference(_lastBlinkTime!).inMilliseconds
+                : (_frames * 400);
+            _measurements.add({
+              'ts': nowCheck.toIso8601String(),
+              'event': 'no_blink',
+              'since_ms': sinceMs,
+            });
+            debugPrint('MY_DEBUG_FACE: no blink alert since=${sinceMs}ms');
+          }
+        } catch (_) {}
+
+        if (mounted) setState(() {});
+      }
+    } catch (e) {
+      debugPrint('Capture/detect error: $e');
+    } finally {
+      _isDetecting = false;
+    }
+  }
+
+  Future<Size?> _getImageSizeFromBytes(Uint8List bytes) async {
+    try {
+      final completer = Completer<ui.Image>();
+      ui.decodeImageFromList(bytes, (ui.Image img) {
+        completer.complete(img);
+      });
+      final ui.Image img = await completer.future;
+      return Size(img.width.toDouble(), img.height.toDouble());
+    } catch (e) {
+      debugPrint('Failed to decode image size: $e');
+      return null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Eye Tracking (Optimized Prototype)')),
+      body: _initializing
+          ? const Center(child: CircularProgressIndicator())
+          : (_controller == null || !_controller!.value.isInitialized)
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: const [
+                  Icon(Icons.camera_alt, size: 64, color: Colors.grey),
+                  SizedBox(height: 12),
+                  Text(
+                    'Presiona ▶ para inicializar la cámara',
+                    style: TextStyle(color: Colors.grey),
+                  ),
+                ],
+              ),
+            )
+          : Stack(
+              fit: StackFit.expand,
+              children: [
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final widgetSize = Size(
+                      constraints.maxWidth,
+                      constraints.maxHeight,
+                    );
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (_previewWidgetSize == null ||
+                          _previewWidgetSize != widgetSize) {
+                        setState(() {
+                          _previewWidgetSize = widgetSize;
+                        });
+                      }
+                    });
+                    return CameraPreview(_controller!);
+                  },
+                ),
+                Positioned(
+                  left: 16,
+                  top: 16,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Streaming: ${_streaming ? 'ON' : 'OFF'}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                        ),
+                      ),
+                      Text(
+                        'Frames: $_frames',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 14,
+                        ),
+                      ),
+                      Text(
+                        'Measuring: ${_measuring ? 'YES' : 'NO'}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 14,
+                        ),
+                      ),
+                      Text(
+                        'Samples: ${_measurements.length}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                        ),
+                      ),
+                      SizedBox(height: 6),
+                      Text(
+                        'Eye line angle: ${_eyeLineAngleDeg != null ? "${_eyeLineAngleDeg!.toStringAsFixed(1)}°" : 'N/A'}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                        ),
+                      ),
+                      Text(
+                        'Gaze angle: ${_gazeAngleDeg != null ? "${_gazeAngleDeg!.toStringAsFixed(1)}°" : 'N/A'}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                        ),
+                      ),
+                      Text(
+                        'Head roll: ${_lastHeadRoll != null ? "${_lastHeadRoll!.toStringAsFixed(1)}°" : 'N/A'}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                        ),
+                      ),
+                      Text(
+                        'Head pitch: ${_lastHeadPitch != null ? "${_lastHeadPitch!.toStringAsFixed(1)}°" : 'N/A'}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                        ),
+                      ),
+                      Text(
+                        'Tilt status: ${_headTiltActive ? 'TILTED' : 'OK'}',
+                        style: TextStyle(
+                          color: _headTiltActive
+                              ? Colors.orangeAccent
+                              : Colors.white,
+                          fontSize: 12,
+                        ),
+                      ),
+                      if (leftEyePosition != null && rightEyePosition != null)
+                        Text(
+                          'LeftEye: ${leftEyePosition!.dx.toStringAsFixed(1)}, ${leftEyePosition!.dy.toStringAsFixed(1)}\n'
+                          'RightEye: ${rightEyePosition!.dx.toStringAsFixed(1)}, ${rightEyePosition!.dy.toStringAsFixed(1)}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                // Draw detected eye markers mapped from image -> preview coordinates
+                if (leftEyePosition != null &&
+                    _previewWidgetSize != null &&
+                    _lastImageSize != null)
+                  Positioned(
+                    left:
+                        _mapImagePointToPreview(leftEyePosition!)?.dx ?? 0 - 8,
+                    top: _mapImagePointToPreview(leftEyePosition!)?.dy ?? 0 - 8,
+                    child: _eyeMarker(Colors.green),
+                  ),
+                if (rightEyePosition != null &&
+                    _previewWidgetSize != null &&
+                    _lastImageSize != null)
+                  Positioned(
+                    left:
+                        _mapImagePointToPreview(rightEyePosition!)?.dx ?? 0 - 8,
+                    top:
+                        _mapImagePointToPreview(rightEyePosition!)?.dy ?? 0 - 8,
+                    child: _eyeMarker(Colors.blueAccent),
+                  ),
+                // Overlay painter for lines/angles
+                CustomPaint(
+                  size: Size.infinite,
+                  painter: _EyeOverlayPainter(
+                    left: _mappedLeftPreview,
+                    right: _mappedRightPreview,
+                    eyeLineAngleDeg: _eyeLineAngleDeg,
+                    gazeAngleDeg: _gazeAngleDeg,
+                  ),
+                ),
+                // If detector not initialized (e.g. running on web), show banner
+                if (_faceDetector == null)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: 8,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black87,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: const Text(
+                          'ML Kit no disponible en web – ejecuta la app en Android/iOS para ver detecciones',
+                          style: TextStyle(color: Colors.white, fontSize: 12),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                
+                // Head tilt visual alert banner
+                if (_headTiltAlerted)
+                  Positioned(
+                    left: 16,
+                    right: 16,
+                    top: 8,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.redAccent.withOpacity(0.95),
+                        borderRadius: BorderRadius.circular(8),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black26,
+                            blurRadius: 8,
+                            offset: Offset(0, 2),
+                          ),
+                        ],
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Icon(Icons.warning, color: Colors.white),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Alerta: inclinación de cabeza sostenida detectada',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            _lastHeadRoll != null || _lastHeadPitch != null
+                                ? 'R:${_lastHeadRoll?.toStringAsFixed(1) ?? 'N/A'}° P:${_lastHeadPitch?.toStringAsFixed(1) ?? 'N/A'}°'
+                                : '',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                // crosshair in center
+                Center(
+                  child: Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      border: Border.all(color: Colors.redAccent, width: 2),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+      floatingActionButton: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          FloatingActionButton(
+            heroTag: 'toggle',
+            onPressed: () async {
+              if (_streaming) {
+                await _stopStream();
+              } else {
+                await _startStream();
+              }
+            },
+            child: Icon(_streaming ? Icons.pause : Icons.play_arrow),
+          ),
+          const SizedBox(width: 12),
+          FloatingActionButton(
+            heroTag: 'measure',
+            onPressed: () async {
+              // toggle measurement recording
+              setState(() {
+                _measuring = !_measuring;
+                if (!_measuring) {
+                  // measurement stopped; you could persist or export _measurements here
+                  debugPrint(
+                    'Measurement stopped. Samples collected: ${_measurements.length}',
+                  );
+                } else {
+                  debugPrint('Measurement started');
+                }
+              });
+            },
+            backgroundColor: _measuring ? Colors.redAccent : null,
+            child: Icon(_measuring ? Icons.stop : Icons.fiber_manual_record),
+          ),
+          const SizedBox(width: 12),
+          FloatingActionButton(
+            heroTag: 'export',
+            onPressed: () async {
+              await _exportMeasurements();
+            },
+            tooltip: 'Exportar muestras',
+            child: const Icon(Icons.share),
+          ),
+          const SizedBox(width: 12),
+          FloatingActionButton(
+            heroTag: 'back',
+            onPressed: () async {
+              await _stopStream();
+              if (context.mounted) Navigator.of(context).pop();
+            },
+            child: const Icon(Icons.arrow_back),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Map a point in image coordinates (pixels of the captured image) to
+  /// preview widget coordinates.
+  Offset? _mapImagePointToPreview(Offset imagePoint) {
+    if (_lastImageSize == null || _previewWidgetSize == null) return null;
+    final imgW = _lastImageSize!.width;
+    final imgH = _lastImageSize!.height;
+    final widgetW = _previewWidgetSize!.width;
+    final widgetH = _previewWidgetSize!.height;
+
+    double x = (imagePoint.dx / imgW) * widgetW;
+    double y = (imagePoint.dy / imgH) * widgetH;
+
+    // mirror horizontally for front camera preview
+    if (_controller?.description.lensDirection == CameraLensDirection.front) {
+      x = widgetW - x;
+    }
+    return Offset(x, y);
+  }
+
+  Widget _eyeMarker(Color color) {
+    return Container(
+      width: 16,
+      height: 16,
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.8),
+        shape: BoxShape.circle,
+        border: Border.all(color: Colors.white, width: 1),
+      ),
+    );
+  }
+
+  // Export collected measurements to CSV and share the file.
+  Future<void> _exportMeasurements() async {
+    if (_measurements.isEmpty) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No hay muestras para exportar.')),
+        );
+      }
+      return;
+    }
+
+    try {
+      final csvBuffer = StringBuffer();
+      // header
+      csvBuffer.writeln('ts,frame,left_x,left_y,right_x,right_y');
+      for (final m in _measurements) {
+        final ts = m['ts'] ?? '';
+        final frame = m['frame']?.toString() ?? '';
+        final left = m['left'];
+        final right = m['right'];
+        final lx = left != null ? (left['x']?.toStringAsFixed(2) ?? '') : '';
+        final ly = left != null ? (left['y']?.toStringAsFixed(2) ?? '') : '';
+        final rx = right != null ? (right['x']?.toStringAsFixed(2) ?? '') : '';
+        final ry = right != null ? (right['y']?.toStringAsFixed(2) ?? '') : '';
+        csvBuffer.writeln('$ts,$frame,$lx,$ly,$rx,$ry');
+      }
+
+      final dir = await getTemporaryDirectory();
+      final fileName =
+          'eye_measurements_${DateTime.now().toIso8601String().replaceAll(':', '-')}.csv';
+      final outFile = File('${dir.path}/$fileName');
+      await outFile.writeAsString(csvBuffer.toString());
+
+      // Copy path to clipboard and show SnackBar with location
+      try {
+        await Clipboard.setData(ClipboardData(text: outFile.path));
+      } catch (_) {
+        // ignore clipboard errors
+      }
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Exportado ${_measurements.length} muestras: ${outFile.path} (ruta copiada al portapapeles)',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('Export error: $e');
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Error al exportar: $e')));
+      }
+    }
+  }
+}
+
+class _EyeOverlayPainter extends CustomPainter {
+  final Offset? left;
+  final Offset? right;
+  final double? eyeLineAngleDeg;
+  final double? gazeAngleDeg;
+
+  _EyeOverlayPainter({
+    this.left,
+    this.right,
+    this.eyeLineAngleDeg,
+    this.gazeAngleDeg,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Paint p = Paint()
+      ..color = Colors.yellowAccent
+      ..strokeWidth = 2
+      ..style = PaintingStyle.stroke;
+
+    final Paint pDot = Paint()
+      ..color = Colors.orangeAccent
+      ..style = PaintingStyle.fill;
+
+    // draw line between eyes
+    if (left != null && right != null) {
+      canvas.drawLine(left!, right!, p);
+      canvas.drawCircle(left!, 6, pDot);
+      canvas.drawCircle(right!, 6, pDot);
+    }
+
+    // draw gaze vector from center to midpoint
+    Offset? mid;
+    if (left != null && right != null) {
+      mid = Offset((left!.dx + right!.dx) / 2, (left!.dy + right!.dy) / 2);
+    } else if (left != null) {
+      mid = left;
+    } else if (right != null) {
+      mid = right;
+    }
+
+    if (mid != null) {
+      final center = Offset(size.width / 2, size.height / 2);
+      final Paint g = Paint()
+        ..color = Colors.lightBlueAccent
+        ..strokeWidth = 2
+        ..style = PaintingStyle.stroke;
+      canvas.drawLine(center, mid, g);
+
+      // arrow head
+      final v = mid - center;
+      final ang = math.atan2(v.dy, v.dx);
+      const arrowSize = 10.0;
+      final p1 = Offset(
+        mid.dx - arrowSize * math.cos(ang - math.pi / 6),
+        mid.dy - arrowSize * math.sin(ang - math.pi / 6),
+      );
+      final p2 = Offset(
+        mid.dx - arrowSize * math.cos(ang + math.pi / 6),
+        mid.dy - arrowSize * math.sin(ang + math.pi / 6),
+      );
+      canvas.drawLine(mid, p1, g);
+      canvas.drawLine(mid, p2, g);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _EyeOverlayPainter oldDelegate) {
+    return oldDelegate.left != left ||
+        oldDelegate.right != right ||
+        oldDelegate.eyeLineAngleDeg != eyeLineAngleDeg ||
+        oldDelegate.gazeAngleDeg != gazeAngleDeg;
+  }
+}
